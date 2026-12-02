@@ -1,2 +1,3 @@
-# Auto detect text files and perform LF normalization
 * text=auto
+# Dữ liệu log giữ nguyên byte, không đổi CRLF/LF (checksum và số dòng phải khớp)
+data/* -text
