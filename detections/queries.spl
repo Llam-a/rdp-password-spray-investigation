@@ -1,0 +1,79 @@
+// Truy vấn Splunk cho bài lab SOC-2026-1201-017
+// Index: bf_lab. Chọn "All time" và đặt múi giờ tài khoản là GMT+7.
+// Trạng thái: [đã chạy] = đã chạy trong Splunk và có kết quả như kỳ vọng; [chưa chạy] = viết sẵn, cần kiểm tra lại.
+// Dòng bắt đầu bằng // là ghi chú của file này, không phải cú pháp SPL. Chỉ sao chép phần câu lệnh.
+
+// 0. Kiểm tra nạp dữ liệu [đã chạy]
+// Kỳ vọng: windows_security.jsonl 1759, sysmon_JUMP01.jsonl 66, rdp_JUMP01.jsonl 9, firewall_edge.csv 246
+index=bf_lab
+| stats count min(_time) as first max(_time) as last by source
+| convert ctime(first) ctime(last)
+
+// 1. Chứng minh đợt ồn: tài khoản nào bị lỗi gì, bao nhiêu lần [đã chạy]
+// Kỳ vọng: tổng 227 (145 lần 0xc0000064, 82 lần 0xc0000072), 02:10:04 đến 02:21:29
+index=bf_lab source="windows_security.jsonl" EventID=4625 IpAddress="198.51.100.77"
+| stats count min(_time) as first_seen max(_time) as last_seen by TargetUserName, Status, SubStatus
+| convert ctime(first_seen) ctime(last_seen)
+| sort first_seen
+
+// 2. Tìm dấu hiệu thành công của IP trong alert [đã chạy]
+// Kỳ vọng: 0 event
+index=bf_lab source="windows_security.jsonl" EventID=4624
+  (IpAddress="198.51.100.77" OR TargetUserName IN ("admin","administrator","backup","demo","guest","office","remote","sa","scanner","support","test","user"))
+
+// 3. Phát hiện spray chậm và thành công sau thất bại từ IP ngoài [đã chạy]
+// Kỳ vọng: 3 dòng (192.0.2.146, 198.51.100.14, 198.51.100.77). Không bắt được 203.0.113.188 (chỉ có thành công)
+index=bf_lab source="windows_security.jsonl" (EventID=4625 OR EventID=4624)
+| where NOT cidrmatch("10.0.0.0/8", IpAddress)
+| stats count(eval(EventID=4625)) as fail count(eval(EventID=4624)) as ok dc(TargetUserName) as users by IpAddress
+| where users>=5 OR (ok>0 AND fail>0)
+
+// 4. Chu kỳ lockout của svc_backup, mỗi 30 phút [đã chạy]
+// Kỳ vọng: 63 dòng. 6 dòng 4624 (18:30 đến 21:00, mỗi dòng 1), rồi 19 chu kỳ từ 21:30 đến 06:30, mỗi chu kỳ 3 dòng:
+// 4625 0xc000006d (5), 4625 0xc0000234 (3) và 4740 (1).
+// Cần fillnull: stats bỏ qua event thiếu một trường dùng để nhóm. 4624 và 4740 không có Status, 4740 không có IpAddress.
+index=bf_lab source="windows_security.jsonl" TargetUserName="svc_backup" EventID IN (4624,4625,4740)
+| fillnull value="-" Status IpAddress
+| bin _time span=30m
+| stats count by _time, EventID, Status, IpAddress
+| sort 0 _time
+
+// 5. Tốc độ byte các phiên RDP để so baseline [đã chạy]
+// Kỳ vọng: 3 phiên (2 của vd.khoa, 1 của 203.0.113.188), tốc độ cùng bậc
+index=bf_lab source="firewall_edge.csv" dst_port=3389 duration_sec>60
+| eval rate_Bps=round(bytes_to_src/duration_sec)
+| table _time src_ip duration_sec bytes_to_src rate_Bps
+
+// 6. Vòng đời phiên RDP trên JUMP01 [đã chạy]
+// Cần chú ý event 24 (ngắt kết nối) mà không có 23 (đăng xuất) của phiên 4
+index=bf_lab source="rdp_JUMP01.jsonl"
+| table _time EventID User SessionID SourceNetworkAddress
+| sort 0 _time
+
+// 7. Tác vụ định kỳ được tạo (4698) [đã chạy]
+index=bf_lab source="windows_security.jsonl" EventID=4698
+| table _time Computer SubjectUserName TaskName TaskContent
+
+// 8. Máy khách dùng chung giữa nhiều IP ngoài (type 3) [đã chạy]
+// Kỳ vọng: đúng 1 dòng: DESKTOP-R8K2P1F, ips = 192.0.2.146 và 203.0.113.188, ip_count = 2, count = 15
+// (KHOA-LAPTOP chỉ có 1 IP nên bị loại bởi where)
+index=bf_lab source="windows_security.jsonl" (EventID=4624 OR EventID=4625) LogonType=3
+| where NOT cidrmatch("10.0.0.0/8", IpAddress) AND WorkstationName!="-"
+| stats values(IpAddress) as ips dc(IpAddress) as ip_count count by WorkstationName
+| where ip_count>1
+
+// 9. Rule 2: đăng nhập thành công đáng ngờ từ IP ngoài (không cần có lần thất bại) [đã chạy]
+// Bắt khi một user: (a) đăng nhập thành công từ hơn 1 IP ngoài, hoặc (b) số sự kiện type 3 khác type 10.
+// Mỗi lần RDP qua NLA bình thường tạo 1 cặp type 3 rồi type 10 (cách nhau ~3 giây).
+// Kỳ vọng: đúng 1 dòng: dt.nga, unique_ips = 2 (192.0.2.146, 203.0.113.188), type3_count = 2, type10_count = 1.
+// vd.khoa (1 IP, 2 cặp 3/10) không bị báo. Rule 1 (truy vấn 3) không bắt được 203.0.113.188 vì không có lần thất bại.
+// Giới hạn:
+//   - Dữ liệu chỉ có 13 giờ, chưa có baseline nhiều ngày. Rule thật cần so với lịch sử 30 ngày.
+//   - Người dùng thật đổi mạng (wifi sang 4G) sẽ bị báo nhầm vì có 2 IP.
+//   - type 3 thiếu type 10 cũng có thể do người dùng đóng cửa sổ giữa chừng; đếm sự kiện, không đếm phiên.
+//   - WorkstationName do client tự khai nên giả được; chỉ dùng làm bằng chứng tương đối.
+//   - Kẻ tấn công chỉ dùng 1 IP và hoàn tất đủ cặp 3/10 thì rule không bắt được.
+index=bf_lab source="windows_security.jsonl" EventID=4624
+| where NOT cidrmatch("10.0.0.0/8", IpAddress)
+| stats dc(IpAddress) as unique_ips, values(IpAddress) as ips, values(WorkstationName) as workstations, count(eval(LogonType=3)) as type3_count, count(eval(LogonType=10)) as type10_count by TargetUserName
+| where unique_ips > 1 OR type3_count != type10_count
